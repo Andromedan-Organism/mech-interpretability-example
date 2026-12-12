@@ -1,0 +1,44 @@
+import inspect
+from pathlib import Path
+
+import torch
+from transformers import AutoTokenizer
+
+
+def save_environment_versions(path: Path, model_id: str, model_revision: str = "") -> None:
+    import tokenizers
+    import transformers
+    import sys
+
+    lines = [
+        f"python={sys.version}",
+        f"torch={torch.__version__}",
+        f"transformers={transformers.__version__}",
+        f"tokenizers={tokenizers.__version__}",
+        f"model={model_id}",
+        f"model_revision={model_revision}",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def check_official_tokenizer(model_id: str) -> tuple[list[dict], dict]:
+    print(f"load_tokenizer signature={inspect.signature(AutoTokenizer.from_pretrained)}")
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    print(f"tokenizer revision: {getattr(tokenizer, 'init_kwargs', {}).get('revision', 'not-reported')}")
+
+    strings = ["12345678", "12,345,678", "12.345.678", "1,23,45,678"]
+    rows = []
+    for text in strings:
+        encoding = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+        ids = encoding["input_ids"]
+        offsets = encoding["offset_mapping"]
+        decoded = [tokenizer.decode([token_id], clean_up_tokenization_spaces=False) for token_id in ids]
+        for token_id, (start, end), token_text in zip(ids, offsets, decoded):
+            substring = text[start:end]
+            assert substring == token_text, (model_id, text, substring, token_text)
+        rows.append({
+            "string": text,
+            "count": len(ids),
+            "tokens": [tokenizer.convert_ids_to_tokens(token_id) for token_id in ids],
+        })
+    return rows, {"model": model_id, "prompt": None}
