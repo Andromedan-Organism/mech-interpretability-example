@@ -2,7 +2,7 @@
 You are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>
 <|im_start|>user
 Which number is larger?
-A: 1234567
-B: 7654321
+A: 7463343
+B: 8056020
 Answer with only the letter A or B.<|im_end|>
 <|im_start|>assistant

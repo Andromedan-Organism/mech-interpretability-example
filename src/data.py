@@ -31,11 +31,11 @@ def generate_lead(rng: random.Random, digits: int) -> tuple[int, int]:
 
 
 def generate_late(rng: random.Random, digits: int) -> tuple[int, int]:
+    k = rng.randint(2, min(4, digits - 2))
     while True:
         x = rng.randint(10 ** (digits - 1), 10 ** digits - 1)
         y = rng.randint(10 ** (digits - 1), 10 ** digits - 1)
         sx, sy = str(x), str(y)
-        k = rng.randint(2, min(4, digits - 2))
         if x != y and sx[:k] == sy[:k] and sx[k] != sy[k]:
             return x, y
 
@@ -48,10 +48,10 @@ def generate_difflen(rng: random.Random) -> tuple[int, int]:
             return x, y
 
 
-def generate_split(split: str, seed: int) -> list[dict]:
+def generate_split(split: str, seed: int, excluded_numbers: set[int] | None = None) -> list[dict]:
     rng = random.Random(seed)
     rows = []
-    used_numbers = set()
+    used_numbers = set(excluded_numbers or ())
     pair_number = 0
 
     for (row_split, pair_type, digits), count in PAIR_COUNTS.items():
@@ -82,8 +82,8 @@ def generate_split(split: str, seed: int) -> list[dict]:
 
 def generate_all() -> tuple[list[dict], list[dict]]:
     dev = generate_split("dev", 0)
-    test = generate_split("test", 1)
     dev_numbers = {row[key] for row in dev for key in ("x", "y")}
+    test = generate_split("test", 1, excluded_numbers=dev_numbers)
     test_numbers = {row[key] for row in test for key in ("x", "y")}
     if dev_numbers & test_numbers:
         raise AssertionError("A number appears in both dev and test")

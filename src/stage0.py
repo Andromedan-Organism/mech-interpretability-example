@@ -1,13 +1,9 @@
-import csv
-import sys
 from pathlib import Path
 
-import torch
 import yaml
 from transformers import AutoTokenizer
 
 from src.data import generate_all, rendered_prompt, save_pairs
-from src.formats import FORMATS, format_number
 from src.model import check_official_tokenizer, save_environment_versions
 
 
@@ -24,9 +20,13 @@ def main() -> None:
     save_pairs(data_dir / "test_pairs.csv", test)
 
     model_id = config["primary_model"]
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_id,
+        revision=config["primary_model_revision"],
+    )
+    first_lead_pair = next(row for row in dev if row["pair_type"] == "lead")
     prompt = tokenizer.apply_chat_template(
-        [{"role": "user", "content": rendered_prompt(1234567, 7654321)}],
+        [{"role": "user", "content": rendered_prompt(first_lead_pair["x"], first_lead_pair["y"])}],
         tokenize=False,
         add_generation_prompt=True,
     )
@@ -35,6 +35,9 @@ def main() -> None:
 
     encoding = tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
     assert len(encoding["offset_mapping"]) > 0
+    answer_ids = tokenizer(["A", "B"], add_special_tokens=False)["input_ids"]
+    assert len(answer_ids[0]) == 1
+    assert len(answer_ids[1]) == 1
     save_environment_versions(
         ROOT / "results" / "versions.txt",
         model_id,
@@ -43,7 +46,7 @@ def main() -> None:
 
     print("OFFICIAL TOKENIZER TABLE")
     print("model|string|count|tokens")
-    rows, _ = check_official_tokenizer(model_id)
+    rows, _ = check_official_tokenizer(model_id, config["primary_model_revision"])
     for row in rows:
         print(f"{model_id}|{row['string']}|{row['count']}|{' '.join(row['tokens'])}")
 

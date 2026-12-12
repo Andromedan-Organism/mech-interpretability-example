@@ -2,7 +2,7 @@ import inspect
 from pathlib import Path
 
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
 def save_environment_versions(path: Path, model_id: str, model_revision: str = "") -> None:
@@ -21,10 +21,10 @@ def save_environment_versions(path: Path, model_id: str, model_revision: str = "
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def check_official_tokenizer(model_id: str) -> tuple[list[dict], dict]:
+def check_official_tokenizer(model_id: str, model_revision: str) -> tuple[list[dict], dict]:
     print(f"load_tokenizer signature={inspect.signature(AutoTokenizer.from_pretrained)}")
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    print(f"tokenizer revision: {getattr(tokenizer, 'init_kwargs', {}).get('revision', 'not-reported')}")
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=model_revision)
+    print(f"tokenizer revision: {model_revision}")
 
     strings = ["12345678", "12,345,678", "12.345.678", "1,23,45,678"]
     rows = []
@@ -42,3 +42,18 @@ def check_official_tokenizer(model_id: str) -> tuple[list[dict], dict]:
             "tokens": [tokenizer.convert_ids_to_tokens(token_id) for token_id in ids],
         })
     return rows, {"model": model_id, "prompt": None}
+
+
+def load_primary_model(
+    model_id: str,
+    model_revision: str,
+    dtype: torch.dtype = torch.float32,
+):
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=model_revision)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        revision=model_revision,
+        dtype=dtype,
+    )
+    model.eval()
+    return tokenizer, model
