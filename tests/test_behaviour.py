@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from src.behaviour import _score_example, _summarize, iter_condition_examples
+from src.behaviour import _score_example, _summarize, iter_condition_examples, run_split
 
 
 def test_condition_counts_and_balanced_orders():
@@ -118,3 +118,44 @@ def test_summary_stops_when_top_token_is_not_a_or_b(tmp_path):
 
     with pytest.raises(RuntimeError, match="below 95%"):
         _summarize(output_path, "dev")
+
+
+def test_run_split_reports_prompt_progress(tmp_path, capsys, monkeypatch):
+    class FakeTokenizer:
+        def __call__(self, values, add_special_tokens):
+            return {"input_ids": [[4], [5]]}
+
+    def fake_score(model, tokenizer, device, example, answer_a_id, answer_b_id):
+        return {
+            "logit_a": 1.0,
+            "logit_b": 0.0,
+            "margin": 1.0,
+            "top_token": "A",
+            "top_token_id": 4,
+            "top_is_a_or_b": True,
+        }
+
+    monkeypatch.setattr("src.behaviour._score_example", fake_score)
+    rows = [{
+        "pair_id": "lead1",
+        "split": "dev",
+        "pair_type": "lead",
+        "digits": 7,
+        "x": 1_234_567,
+        "y": 2_345_678,
+    }]
+    run_split(
+        "dev",
+        rows,
+        model=None,
+        tokenizer=FakeTokenizer(),
+        device=torch.device("cpu"),
+        output_dir=tmp_path,
+        progress_every=10,
+        progress_interval_seconds=3600,
+    )
+    output = capsys.readouterr().out
+    assert "[dev] Starting 1 pairs; 20 prompts" in output
+    assert "[dev] 10/20" in output
+    assert "[dev] 20/20 (100.0%)" in output
+    assert len((tmp_path / "behaviour_dev.csv").read_text(encoding="utf-8").splitlines()) == 21

@@ -1,5 +1,6 @@
 import csv
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import torch
@@ -38,6 +39,13 @@ OUTPUT_FIELDS = (
     "top_token_id",
     "top_is_a_or_b",
 )
+
+
+def _format_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def _ordered_values(x: int, y: int):
@@ -193,7 +201,8 @@ def _summarize(path: Path, split: str) -> list[dict]:
         print(
             f"{split}|{condition}|{format_key}|n={summary['n']}|"
             f"accuracy={summary['accuracy']:.4f}|top_A_or_B={summary['top_a_or_b']:.4f}|"
-            f"mean_margin={summary['mean_margin']:.6f}"
+            f"mean_margin={summary['mean_margin']:.6f}",
+            flush=True,
         )
     failures = [row for row in summaries if row["top_a_or_b"] < 0.95]
     if failures:
@@ -204,9 +213,39 @@ def _summarize(path: Path, split: str) -> list[dict]:
     return summaries
 
 
-def run_split(split: str, rows: list[dict], model, tokenizer, device, output_dir: Path) -> list[dict]:
+def run_split(
+    split: str,
+    rows: list[dict],
+    model,
+    tokenizer,
+    device,
+    output_dir: Path,
+    progress_every: int,
+    progress_interval_seconds: float,
+) -> list[dict]:
+    if progress_every < 1:
+        raise ValueError("progress_every must be at least 1.")
+    if progress_interval_seconds <= 0:
+        raise ValueError("progress_interval_seconds must be positive.")
+
     answer_a_id, answer_b_id = _answer_token_ids(tokenizer)
     output_path = output_dir / f"behaviour_{split}.csv"
+    condition_counts = Counter(
+        (example["condition"], example["format"])
+        for example in iter_condition_examples(rows)
+    )
+    total_prompts = sum(condition_counts.values())
+    print(
+        f"[{split}] Starting {len(rows)} pairs; {total_prompts} prompts; "
+        f"writing {output_path}",
+        flush=True,
+    )
+    for (condition, format_key), count in sorted(condition_counts.items()):
+        print(f"[{split}] planned {condition}/{format_key}: {count} prompts", flush=True)
+
+    start_time = time.monotonic()
+    last_report_time = start_time
+    completed = 0
     with output_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=OUTPUT_FIELDS)
         writer.writeheader()
@@ -229,6 +268,33 @@ def run_split(split: str, rows: list[dict], model, tokenizer, device, output_dir
                 "correct_letter": example["correct_letter"],
                 **scores,
             })
+            completed += 1
+            now = time.monotonic()
+            if (
+                completed % progress_every == 0
+                or now - last_report_time >= progress_interval_seconds
+                or completed == total_prompts
+            ):
+                elapsed = now - start_time
+                prompts_per_second = completed / elapsed if elapsed else 0.0
+                remaining = (
+                    (total_prompts - completed) / prompts_per_second
+                    if prompts_per_second
+                    else 0.0
+                )
+                handle.flush()
+                print(
+                    f"[{split}] {completed}/{total_prompts} "
+                    f"({completed / total_prompts:.1%}) | "
+                    f"{prompts_per_second:.2f} prompts/s | "
+                    f"elapsed {_format_duration(elapsed)} | "
+                    f"ETA {_format_duration(remaining)} | "
+                    f"current={example['condition']}/{example['format']} "
+                    f"pair={example['pair_id']} order={example['order']}",
+                    flush=True,
+                )
+                last_report_time = now
+    print(f"[{split}] Inference complete; summarizing saved rows.", flush=True)
     return _summarize(output_path, split)
 
 
@@ -239,12 +305,18 @@ def main() -> None:
         raise ValueError("Stage 1 requires batch_size=1.")
     if config["torch_dtype"] != "float32":
         raise ValueError("Stage 1 requires float32 model weights.")
+    if config["progress_every"] < 1 or config["progress_interval_seconds"] <= 0:
+        raise ValueError("Progress reporting intervals must be positive.")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type != "cuda":
         raise RuntimeError("Stage 1 is configured for the Colab T4 GPU; CUDA is unavailable.")
 
-    print(f"device={torch.cuda.get_device_name(device)}")
-    print("batch_size=1 dtype=float32")
+    print(f"device={torch.cuda.get_device_name(device)}", flush=True)
+    print(
+        f"batch_size=1 dtype=float32 progress_every={config['progress_every']} "
+        f"progress_interval_seconds={config['progress_interval_seconds']}",
+        flush=True,
+    )
     model_id = config["primary_model"]
     revision = config["primary_model_revision"]
     tokenizer, model = load_primary_model(model_id, revision, dtype=torch.float32)
@@ -257,13 +329,22 @@ def main() -> None:
         seed = config["seed"][split]
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
-        print(f"seed_{split}={seed}")
+        print(f"Starting split={split} seed={seed}", flush=True)
         data_path = ROOT / "data" / f"{split}_pairs.csv"
         with data_path.open("r", newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
         if not rows:
             raise ValueError(f"No {split} pairs found in {data_path}")
-        run_split(split, rows, model, tokenizer, device, output_dir)
+        run_split(
+            split,
+            rows,
+            model,
+            tokenizer,
+            device,
+            output_dir,
+            progress_every=config["progress_every"],
+            progress_interval_seconds=config["progress_interval_seconds"],
+        )
 
     print("Stage 1 behavior runs complete. Stop for human review.")
 

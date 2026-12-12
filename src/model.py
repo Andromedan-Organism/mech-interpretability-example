@@ -49,11 +49,15 @@ def load_primary_model(
     model_revision: str,
     dtype: torch.dtype = torch.float32,
 ):
+    print(f"Loading tokenizer: {model_id} at {model_revision}", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=model_revision)
+    print("Tokenizer loaded.", flush=True)
+    print(f"Loading model weights with dtype={dtype}.", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
         revision=model_revision,
         dtype=dtype,
     )
     model.eval()
+    print("Model loaded and set to eval mode.", flush=True)
     return tokenizer, model
