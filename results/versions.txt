@@ -1,5 +1,5 @@
-python=3.14.7 (main, Aug  7 2026, 02:26:22) [MSC v.1944 64 bit (AMD64)]
-torch=2.15.0+cpu
+python=3.13.18 (main, Oct 26 2026, 15:28:15) [GCC 13.3.0]
+torch=2.14.1+cu130
 transformers=5.27.1
 tokenizers=0.23.3
 model=Qwen/Qwen2.5-1.5B-Instruct
