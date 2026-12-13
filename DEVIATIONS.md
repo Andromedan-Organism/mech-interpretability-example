@@ -11,3 +11,7 @@ After Colab showed only a `CalledProcessError` without the child traceback, chan
 ## 2026-12-13 — Colab Hugging Face authentication
 
 Added a Colab Secrets login cell for `HF_TOKEN` and explicit token forwarding to the Stage 1 tokenizer and model loaders. The token is not committed or printed. This only changes authentication plumbing; experiment prompts, data, conditions, and metrics are unchanged. No Stage 1 results were inspected while making it.
+
+## 2026-12-13 — Stage 2 probe implementation after Stage 1 run
+
+Implemented the user-approved Stage 2 setup after Stage 1 outputs were collected: fit unregularized per-layer linear regressions on dev numbers, evaluate on test numbers, test all six source formats against all six target formats, and include a shuffled-label control with R² and MSE. Stage 1's extra `length_conflict/plain` rows are not used; Stage 2 uses only main-condition prompts rebuilt from the locked pair files. No Stage 1 results were used to tune Stage 2 choices.
