@@ -1,0 +1,16 @@
+model=Qwen/Qwen2.5-1.5B-Instruct
+model_revision=989aa7980e4cf806f80c7fef2b1adb7bc71aa306
+probe=ordinary_least_squares_with_intercept
+target=log10(number)
+feature_scaling=per_layer_train_mean_and_standard_deviation
+feature=decoder_layer_output_at_last_digit_of_number_A
+final_layer_capture=pre_final_norm
+format_transfer=all_six_source_formats_to_all_six_target_formats
+train_split=dev
+evaluation_split=test
+num_layers=28
+hidden_size=1536
+train_numbers_per_format=1600
+test_numbers_per_format=3800
+shuffled_label_seed=20
+metrics=R2,MSE
