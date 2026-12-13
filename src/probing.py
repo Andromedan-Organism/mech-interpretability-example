@@ -182,6 +182,7 @@ def fit_linear_probes(
     labels: torch.Tensor,
     shuffle_labels: bool = False,
     seed: int = 0,
+    progress_label: str = "probe",
 ) -> dict:
     assert features.ndim == 3
     assert labels.ndim == 1 and labels.shape[0] == features.shape[0]
@@ -218,6 +219,10 @@ def fit_linear_probes(
         scales[layer_index] = scale
         biases[layer_index] = solution[0]
         weights[layer_index] = solution[1:]
+        print(
+            f"[{progress_label}] fitted layer {layer_index + 1}/{num_layers}",
+            flush=True,
+        )
 
     return {
         "mean": means,
@@ -261,6 +266,8 @@ def _write_run_info(
             f"model={model_id}",
             f"model_revision={revision}",
             "probe=ordinary_least_squares_with_intercept",
+            "target=log10(number)",
+            "feature_scaling=per_layer_train_mean_and_standard_deviation",
             "feature=decoder_layer_output_at_last_digit_of_number_A",
             "final_layer_capture=pre_final_norm",
             "format_transfer=all_six_source_formats_to_all_six_target_formats",
@@ -300,6 +307,7 @@ def main(hf_token: str | None = None) -> None:
     )
     model.to(device)
     model.eval()
+    assert tokenizer.is_fast
 
     num_layers = int(model.config.num_hidden_layers)
     hidden_size = int(model.config.hidden_size)
@@ -354,12 +362,17 @@ def main(hf_token: str | None = None) -> None:
         )
         label_seed = config["probe_seed"] + source_index
         probes_by_source[source_format] = {
-            "true": fit_linear_probes(train_features, dev_labels),
+            "true": fit_linear_probes(
+                train_features,
+                dev_labels,
+                progress_label=f"probe fit {source_format}",
+            ),
             "shuffled": fit_linear_probes(
                 train_features,
                 dev_labels,
                 shuffle_labels=True,
                 seed=label_seed,
+                progress_label=f"shuffled fit {source_format}",
             ),
         }
         del train_features
