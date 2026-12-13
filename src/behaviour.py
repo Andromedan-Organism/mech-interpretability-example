@@ -298,7 +298,7 @@ def run_split(
     return _summarize(output_path, split)
 
 
-def main() -> None:
+def main(hf_token: str | None = None) -> None:
     with (ROOT / "config.yaml").open("r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
     if config["batch_size"] != 1:
@@ -319,7 +319,12 @@ def main() -> None:
     )
     model_id = config["primary_model"]
     revision = config["primary_model_revision"]
-    tokenizer, model = load_primary_model(model_id, revision, dtype=torch.float32)
+    tokenizer, model = load_primary_model(
+        model_id,
+        revision,
+        dtype=torch.float32,
+        token=hf_token,
+    )
     model.to(device)
     output_dir = ROOT / "results"
     output_dir.mkdir(parents=True, exist_ok=True)
