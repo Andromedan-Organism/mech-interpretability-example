@@ -9,8 +9,11 @@ seed:
 batch_size: 1
 torch_dtype: "float32"
 bootstrap_resamples: 10000
+permutation_resamples: 100000
+stats_seed: 42
 progress_every: 100
 progress_interval_seconds: 30
+stage3_progress_every: 1
 probe_seed: 20
 probe_progress_every: 100
 

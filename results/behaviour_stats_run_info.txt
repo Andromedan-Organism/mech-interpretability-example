@@ -1,0 +1,10 @@
+unit=pair
+order_aggregation=mean_of_AB_and_BA
+primary=equal_weight_mean_of_lead_late_7_and_8_digit_cells
+bootstrap_resamples=10000
+sign_flip_permutations=100000
+sign_flip_alternative=two_sided
+analysis_seed=42
+holm_families=H1,H2
+excluded_rows=condition=length_conflict_and_format=plain
+primary_split=test
