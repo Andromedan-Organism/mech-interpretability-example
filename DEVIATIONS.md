@@ -21,3 +21,17 @@ Implemented the user-approved Stage 2 setup after Stage 1 outputs were collected
 Added the Stage 1 pair-level analysis after behavior results were collected. The protocol specified 10,000 bootstrap resamples but did not specify the bootstrap seed or sign-flip Monte Carlo count; the user approved seed 42 and 100,000 sign flips. The analysis averages both orders within each pair, gives equal weight to the four primary 7/8-digit lead/late cells, applies Holm correction within H1 and H2, and excludes the redundant `length_conflict/plain` rows. The 6-digit lead/late results are included separately as preregistered secondary estimates, with European six-digit results flagged as ambiguous. This is analysis of the locked outputs, not model-choice tuning.
 
 Implemented Stage 3 triple generation, residual interchange, sanity checks, dev-only cell selection, and test outputs as specified. For the shared eligible set, the user clarified that a triple is retained only if base, donor, and control are correct in both A/B orders; bootstrap resampling clusters the two orders within eligible triples. The 200 dev and 500 test triples were generated once and saved in `data/stage3_dev_triples.csv` and `data/stage3_test_triples.csv`; they are disjoint from each other and all Stage 1 pair numbers. Only tiny randomly initialized Qwen models were used in CPU tests. The primary-model Stage 3 run has not been performed because this local runtime has no CUDA device.
+
+## 2026-12-16 — Stage 3 checkpoint and resume
+
+After a Stage 3 run on Colab exceeded the free-tier session limit, added resumable
+progress saving. Completed triples are written to `results/stage3/{split}_grid.csv`
+and flushed to disk after each triple. On rerun, complete triples are read back,
+incomplete trailing triples are dropped, and the remaining work continues. Metrics
+are rebuilt from the saved rows with the same formula and seeds. A per-run time
+budget (`stage3_time_budget_seconds`, default 2700 seconds, overridable from the
+notebook cell) stops the run cleanly between triples so results are saved before
+Colab disconnects. Sanity checks are skipped on resume via a marker file, and the
+existing `run_info.txt` is checked for an exact match. This changes only scheduling
+and persistence; prompts, triples, sites, layers, metrics, seeds, and the
+dev-only selection rule are unchanged. No Stage 3 results were inspected.

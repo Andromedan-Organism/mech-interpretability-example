@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import random
 import time
 from collections import defaultdict
@@ -667,6 +668,103 @@ def _choose_cells(dev_metrics: list[dict]) -> dict:
     return selected
 
 
+def _parse_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value in ("True", "False"):
+        return value == "True"
+    raise ValueError(f"Unexpected boolean value: {value!r}")
+
+
+def _accumulate_row(stats_by_cell, row: dict) -> None:
+    cell_key = (row["donor_format"], row["base_format"], row["site"], row["layer"])
+    triple_id = row["triple_id"]
+    triple_stats = stats_by_cell[cell_key].setdefault(
+        triple_id,
+        {
+            "eligible_count": 0,
+            "donor_flip_count": 0,
+            "control_flip_count": 0,
+            "recovery_numerator": 0.0,
+            "recovery_denominator": 0.0,
+            "total_count": 0,
+        },
+    )
+    eligible = _parse_bool(row["eligible"])
+    triple_stats["total_count"] += 1
+    if eligible:
+        patched = row["patched_prediction"]
+        base_prediction = row["base_prediction"]
+        control_patched = row["control_patched_prediction"]
+        triple_stats["eligible_count"] += 1
+        triple_stats["donor_flip_count"] += int(
+            patched != base_prediction and patched in ("A", "B")
+        )
+        triple_stats["control_flip_count"] += int(
+            control_patched != base_prediction and control_patched in ("A", "B")
+        )
+        triple_stats["recovery_numerator"] += (
+            float(row["patched_margin_donor_label"])
+            - float(row["base_margin_donor_label"])
+        )
+        triple_stats["recovery_denominator"] += (
+            float(row["donor_same_format_margin"])
+            - float(row["base_margin_donor_label"])
+        )
+
+
+def _flush_and_sync(handle) -> None:
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def _load_completed_grid(raw_path: Path, sites: tuple[str, ...], num_layers: int):
+    completed_keys = set()
+    stats_by_cell = defaultdict(dict)
+    if not raw_path.exists():
+        return completed_keys, stats_by_cell
+    expected_rows = 2 * (num_layers + 1) * len(sites)
+    with raw_path.open("r", newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        assert reader.fieldnames == list(GRID_FIELDS), reader.fieldnames
+        rows = list(reader)
+    grouped = {}
+    for row in rows:
+        key = (row["donor_format"], row["base_format"], row["triple_id"])
+        grouped.setdefault(key, []).append(row)
+    kept_keys = []
+    dropped = False
+    for key, key_rows in grouped.items():
+        if len(key_rows) > expected_rows:
+            raise ValueError(f"Corrupt Stage 3 checkpoint for {key}")
+        item_keys = {
+            (row["order"], row["site"], row["layer"]) for row in key_rows
+        }
+        if len(key_rows) == expected_rows and len(item_keys) == expected_rows:
+            kept_keys.append(key)
+        else:
+            dropped = True
+    if dropped:
+        tmp_path = raw_path.with_suffix(".csv.tmp")
+        with tmp_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=GRID_FIELDS)
+            writer.writeheader()
+            for key in kept_keys:
+                for row in grouped[key]:
+                    writer.writerow(row)
+            _flush_and_sync(handle)
+        os.replace(tmp_path, raw_path)
+        print(
+            f"[stage3 checkpoint] dropped incomplete triples from {raw_path}",
+            flush=True,
+        )
+    for key in kept_keys:
+        completed_keys.add(key)
+        for row in grouped[key]:
+            _accumulate_row(stats_by_cell, row)
+    return completed_keys, stats_by_cell
+
+
 def _run_split(
     split: str,
     rows: list[dict],
@@ -679,26 +777,49 @@ def _run_split(
     progress_every: int,
     config: dict,
     sites: tuple[str, ...] = ALL_SITES,
+    time_budget_seconds: float | None = None,
 ):
+    num_layers = int(model.config.num_hidden_layers)
     total = 2 * len(rows) * len(format_pairs)
-    planned_forwards = total * (
-        4 + (int(model.config.num_hidden_layers) + 1) * len(sites) * 2
-    )
+    planned_forwards = total * (4 + (num_layers + 1) * len(sites) * 2)
+    raw_path = output_dir / f"{split}_grid.csv"
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    completed_keys, stats_by_cell = _load_completed_grid(raw_path, sites, num_layers)
+    completed = 2 * len(completed_keys)
+    starting_completed = completed
     print(
         f"[stage3 {split}] planned {total} prompt variants and approximately "
         f"{planned_forwards:,} model forwards across sites={','.join(sites)}",
         flush=True,
     )
-    completed = 0
+    if completed:
+        print(
+            f"[stage3 {split}] resuming: {completed}/{total} prompt variants "
+            f"already saved in {raw_path}",
+            flush=True,
+        )
     started = time.monotonic()
-    stats_by_cell = defaultdict(dict)
-    raw_path = output_dir / f"{split}_grid.csv"
-    raw_path.parent.mkdir(parents=True, exist_ok=True)
-    with raw_path.open("w", newline="", encoding="utf-8") as raw_handle:
-        writer = csv.DictWriter(raw_handle, fieldnames=GRID_FIELDS)
+    file_existed = raw_path.exists()
+    raw_handle = raw_path.open(
+        "a" if file_existed else "w", newline="", encoding="utf-8"
+    )
+    writer = csv.DictWriter(raw_handle, fieldnames=GRID_FIELDS)
+    if not file_existed or raw_path.stat().st_size == 0:
         writer.writeheader()
+        _flush_and_sync(raw_handle)
+    incomplete = False
+    try:
         for donor_format, base_format in format_pairs:
             for triple in rows:
+                key = (donor_format, base_format, triple["triple_id"])
+                if key in completed_keys:
+                    continue
+                if (
+                    time_budget_seconds is not None
+                    and time.monotonic() - started >= time_budget_seconds
+                ):
+                    incomplete = True
+                    break
                 order_results = [
                     _run_example(
                         model, tokenizer, example, donor_format, base_format, device, sites
@@ -711,46 +832,14 @@ def _run_split(
                     for row in item_rows:
                         row["eligible"] = triple_eligible
                         writer.writerow({field: row[field] for field in GRID_FIELDS})
-                        cell_key = (
-                            row["donor_format"], row["base_format"], row["site"], row["layer"]
-                        )
-                        triple_id = row["triple_id"]
-                        triple_stats = stats_by_cell[cell_key].setdefault(
-                            triple_id,
-                            {
-                                "eligible_count": 0,
-                                "donor_flip_count": 0,
-                                "control_flip_count": 0,
-                                "recovery_numerator": 0.0,
-                                "recovery_denominator": 0.0,
-                                "total_count": 0,
-                            },
-                        )
-                        triple_stats["total_count"] += 1
-                        if triple_eligible:
-                            triple_stats["eligible_count"] += 1
-                            triple_stats["donor_flip_count"] += int(
-                                row["patched_prediction"] != row["base_prediction"]
-                                and row["patched_prediction"] in ("A", "B")
-                            )
-                            triple_stats["control_flip_count"] += int(
-                                row["control_patched_prediction"] != row["base_prediction"]
-                                and row["control_patched_prediction"] in ("A", "B")
-                            )
-                            triple_stats["recovery_numerator"] += (
-                                row["patched_margin_donor_label"]
-                                - row["base_margin_donor_label"]
-                            )
-                            triple_stats["recovery_denominator"] += (
-                                row["donor_same_format_margin"]
-                                - row["base_margin_donor_label"]
-                            )
+                        _accumulate_row(stats_by_cell, row)
                     completed += 1
                     if completed % progress_every == 0 or completed == total:
                         elapsed = time.monotonic() - started
-                        rate = completed / elapsed if elapsed else 0
+                        new_completed = completed - starting_completed
+                        rate = new_completed / elapsed if elapsed else 0
                         eta = (total - completed) / rate if rate else 0
-                        raw_handle.flush()
+                        _flush_and_sync(raw_handle)
                         print(
                             f"[stage3 {split}] {completed}/{total} "
                             f"({completed / total:.1%}) {rate:.2f} items/s ETA {int(eta)}s "
@@ -758,12 +847,30 @@ def _run_split(
                             f"order={example_order}",
                             flush=True,
                         )
-    metric_rows = _metric_rows(stats_by_cell, split, np.random.default_rng(seed),
-                               config["bootstrap_resamples"])
+                _flush_and_sync(raw_handle)
+                completed_keys.add(key)
+            if incomplete:
+                break
+    finally:
+        _flush_and_sync(raw_handle)
+        raw_handle.close()
+    if incomplete:
+        print(
+            f"[stage3 {split}] time budget reached at {completed}/{total}; "
+            f"progress saved to {raw_path}. Rerun to continue.",
+            flush=True,
+        )
+        return None, False
+    metric_rows = _metric_rows(
+        stats_by_cell,
+        split,
+        np.random.default_rng(seed),
+        config["bootstrap_resamples"],
+    )
     metric_path = output_dir / f"{split}_metrics.csv"
     _write_rows(metric_path, METRIC_FIELDS, metric_rows)
     print(f"Saved {raw_path} and {metric_path}", flush=True)
-    return metric_rows
+    return metric_rows, True
 
 
 def _run_sanity_checks(model, tokenizer, example, device):
@@ -811,11 +918,18 @@ def _run_sanity_checks(model, tokenizer, example, device):
     print("All Stage 3 intervention sanity checks passed.", flush=True)
 
 
-def main(hf_token: str | None = None) -> None:
+def main(
+    hf_token: str | None = None,
+    time_budget_seconds: float | None = None,
+) -> bool:
     with (ROOT / "config.yaml").open("r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
     if config["batch_size"] != 1 or config["torch_dtype"] != "float32":
         raise ValueError("Stage 3 requires batch_size=1 and float32 model weights.")
+    if time_budget_seconds is None:
+        time_budget_seconds = config.get("stage3_time_budget_seconds")
+    if time_budget_seconds is not None and time_budget_seconds <= 0:
+        time_budget_seconds = None
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type != "cuda":
         raise RuntimeError("Stage 3 requires a CUDA runtime; select a Colab T4 GPU.")
@@ -828,11 +942,24 @@ def main(hf_token: str | None = None) -> None:
         flush=True,
     )
     output_dir = ROOT / "results" / "stage3"
+    allowed_outputs = {
+        "versions.txt", "run_info.txt", "sanity_checks_passed.txt",
+        "dev_grid.csv", "dev_metrics.csv", "selected_cells.json",
+        "test_grid.csv", "test_metrics.csv", "test_evidence_grid.csv",
+    }
     if output_dir.exists():
-        existing_outputs = [path.name for path in output_dir.iterdir() if path.is_file()]
-        if existing_outputs:
+        existing_outputs = {path.name for path in output_dir.iterdir() if path.is_file()}
+        unexpected = sorted(existing_outputs - allowed_outputs)
+        if unexpected:
             raise FileExistsError(
-                f"Stage 3 output directory is not empty; refusing to overwrite: {existing_outputs}"
+                "Stage 3 output directory contains unexpected files; "
+                f"refusing to overwrite: {unexpected}"
+            )
+        if existing_outputs:
+            print(
+                f"Resuming Stage 3 from existing outputs in {output_dir}: "
+                + ", ".join(sorted(existing_outputs)),
+                flush=True,
             )
     model_id = config["primary_model"]
     revision = config["primary_model_revision"]
@@ -842,34 +969,45 @@ def main(hf_token: str | None = None) -> None:
     model.to(device)
     model.eval()
     assert tokenizer.is_fast
-    _run_sanity_checks(model, tokenizer, next(iter(_ordered_examples(dev_rows))), device)
     output_dir.mkdir(parents=True, exist_ok=True)
+    sanity_marker = output_dir / "sanity_checks_passed.txt"
+    if sanity_marker.exists():
+        print("Stage 3 sanity checks already passed in an earlier run; skipping.", flush=True)
+    else:
+        _run_sanity_checks(model, tokenizer, next(iter(_ordered_examples(dev_rows))), device)
+        sanity_marker.write_text("sanity checks passed\n", encoding="utf-8")
     save_environment_versions(output_dir / "versions.txt", model_id, revision)
-    (output_dir / "run_info.txt").write_text(
-        "\n".join((
-            "intervention=residual_output_replacement",
-            "activation_site=decoder_block_output_or_embedding_output",
-            "batch_size=1",
-            f"dtype={config['torch_dtype']}",
-            f"num_layers={model.config.num_hidden_layers}",
-            f"hidden_size={model.config.hidden_size}",
-            f"dev_triples={len(dev_rows)}",
-            f"test_triples={len(test_rows)}",
-            f"dev_seed={config['seed']['stage3_dev']}",
-            f"test_seed={config['seed']['stage3_test']}",
-            f"bootstrap_resamples={config['bootstrap_resamples']}",
-            "test_format_pairs=" + ",".join(
-                f"{donor}->{base}" for donor, base in FORMAT_PAIRS
-            ),
-            "test_sites=" + ",".join(ALL_SITES),
-            "dev_selection_sites=" + ",".join(EVIDENCE_SITES),
-            "selection_rule=western_to_indian_and_western_to_european_max_donor_minus_control_flip_rate",
-        )) + "\n",
-        encoding="utf-8",
-    )
+    run_info = "\n".join((
+        "intervention=residual_output_replacement",
+        "activation_site=decoder_block_output_or_embedding_output",
+        "batch_size=1",
+        f"dtype={config['torch_dtype']}",
+        f"num_layers={model.config.num_hidden_layers}",
+        f"hidden_size={model.config.hidden_size}",
+        f"dev_triples={len(dev_rows)}",
+        f"test_triples={len(test_rows)}",
+        f"dev_seed={config['seed']['stage3_dev']}",
+        f"test_seed={config['seed']['stage3_test']}",
+        f"bootstrap_resamples={config['bootstrap_resamples']}",
+        "test_format_pairs=" + ",".join(
+            f"{donor}->{base}" for donor, base in FORMAT_PAIRS
+        ),
+        "test_sites=" + ",".join(ALL_SITES),
+        "dev_selection_sites=" + ",".join(EVIDENCE_SITES),
+        "selection_rule=western_to_indian_and_western_to_european_max_donor_minus_control_flip_rate",
+    )) + "\n"
+    run_info_path = output_dir / "run_info.txt"
+    if run_info_path.exists():
+        if run_info_path.read_text(encoding="utf-8") != run_info:
+            raise ValueError(
+                "Existing Stage 3 run_info.txt does not match the current configuration; "
+                "refusing to resume a different run."
+            )
+    else:
+        run_info_path.write_text(run_info, encoding="utf-8")
 
     dev_pairs = (("western", "indian"), ("western", "european"))
-    dev_metrics = _run_split(
+    dev_metrics, dev_complete = _run_split(
         "dev",
         dev_rows,
         dev_pairs,
@@ -881,13 +1019,25 @@ def main(hf_token: str | None = None) -> None:
         progress_every=config["stage3_progress_every"],
         config=config,
         sites=EVIDENCE_SITES,
+        time_budget_seconds=time_budget_seconds,
     )
-    selected = _choose_cells(dev_metrics)
+    if not dev_complete:
+        print(
+            "Stage 3 dev split is incomplete. Rerun the Stage 3 cell to continue.",
+            flush=True,
+        )
+        return False
     selected_path = output_dir / "selected_cells.json"
-    selected_path.write_text(json.dumps(selected, indent=2) + "\n", encoding="utf-8")
+    if selected_path.exists():
+        selected = json.loads(selected_path.read_text(encoding="utf-8"))
+    else:
+        selected = _choose_cells(dev_metrics)
+        selected_path.write_text(
+            json.dumps(selected, indent=2) + "\n", encoding="utf-8"
+        )
     print(f"Dev-selected cells saved to {selected_path}", flush=True)
 
-    test_metrics = _run_split(
+    test_metrics, test_complete = _run_split(
         "test",
         test_rows,
         FORMAT_PAIRS,
@@ -898,7 +1048,14 @@ def main(hf_token: str | None = None) -> None:
         seed=config["seed"]["stage3_test"],
         progress_every=config["stage3_progress_every"],
         config=config,
+        time_budget_seconds=time_budget_seconds,
     )
+    if not test_complete:
+        print(
+            "Stage 3 test split is incomplete. Rerun the Stage 3 cell to continue.",
+            flush=True,
+        )
+        return False
     selection_rows = [
         row for row in test_metrics
         if row["donor_format"] == "western"
@@ -937,6 +1094,7 @@ def main(hf_token: str | None = None) -> None:
         + ("GO" if passed else "NO-GO"),
         flush=True,
     )
+    return True
 
 
 if __name__ == "__main__":
